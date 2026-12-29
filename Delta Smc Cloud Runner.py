@@ -1,9 +1,10 @@
+```python
 """
-Delta Exchange India - SMC v3 24/7 Cloud Runner (GitHub Actions - 100% Free)
-=============================================================================
-Runs ONCE per trigger (every 5 minutes via GitHub Actions cron) and exits in ~5s.
-Works even when Google Colab is CLOSED and your phone is OFF or offline!
-Uses GitHub Secrets (BOT_TOKEN & CHAT_ID) so your token stays 100% private.
+Delta Exchange India - SMC v3 Cloud Runner (SINGLE ACTIVE TRADE EDITION)
+========================================================================
+Persists pending_order, active_trade, and cooldown_until in bot_state.json.
+Strictly blocks ALL overlapping signals on BTCUSD & ETHUSD until the current
+limit order expires (60m) or the active trade hits SL / BE / TP / News Exit.
 """
 
 import json
@@ -15,12 +16,11 @@ import numpy as np
 import pandas as pd
 import requests
 
-# Read secrets from GitHub Actions environment variables
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT_ID = os.environ.get("CHAT_ID", "")
 
 CONFIG = {
-    "symbols": ["BTCUSD", "ETHUSD"],    # Gold excluded (v3 profitable pairs)
+    "symbols": ["BTCUSD", "ETHUSD"],
     "capital_inr": 1000.0,
     "max_sl_inr": 50.0,
     "target_inr": 150.0,
@@ -28,10 +28,12 @@ CONFIG = {
     "max_fee_pct_of_sl": 0.12,          # Fee-Guard: max INR 6 round-trip fee+GST
     "max_leverage": 15.0,
     "max_signals_per_day": 3,
+    "limit_expiry_minutes": 60,
+    "post_trade_cooldown_minutes": 30,
     "usd_to_inr": 93.5,
     "news_blackout_minutes": 10,
-    "session_start_ist": 12,            # 12:00 IST
-    "session_end_ist": 24,              # 24:00 IST
+    "session_start_ist": 12,
+    "session_end_ist": 24,
     "gst_rate": 0.18,
     "swing_lookback": 10,
     "sl_atr_buffer": 0.35,
@@ -72,10 +74,26 @@ def load_state() -> dict:
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
+                data = json.load(f)
+                data.setdefault("pending_order", None)
+                data.setdefault("active_trade", None)
+                data.setdefault("cooldown_until", None)
+                data.setdefault("last_candle", {})
+                data.setdefault("daily_date", "")
+                data.setdefault("daily_count", 0)
+                data.setdefault("in_news", False)
+                return data
         except Exception:
             pass
-    return {"last_candle": {}, "daily_date": "", "daily_count": 0, "in_news": False}
+    return {
+        "pending_order": None,
+        "active_trade": None,
+        "cooldown_until": None,
+        "last_candle": {},
+        "daily_date": "",
+        "daily_count": 0,
+        "in_news": False,
+    }
 
 
 def save_state(state: dict):
@@ -190,12 +208,102 @@ def evaluate_latest_signal(symbol: str, df_5m: pd.DataFrame):
     be_px = entry_px + sl_dist * CONFIG["move_sl_to_be_at_r"] if side == "LONG" else entry_px - sl_dist * CONFIG["move_sl_to_be_at_r"]
 
     return {
-        "symbol": symbol, "candle_ts": bar["timestamp"], "side": side, "setup": setup_name,
-        "entry": round(entry_px, 2), "sl": round(sl_px, 2), "tp": round(tp_px, 2), "be_trigger": round(be_px, 2),
-        "contracts": contracts, "lot_qty": round(contracts * spec["lot_size"], 4),
-        "risk_inr": round(risk_lot * contracts, 2), "fee_inr": round(fee_lot * contracts, 2),
+        "symbol": symbol,
+        "candle_ts": str(bar["timestamp"]),
+        "side": side,
+        "setup": setup_name,
+        "entry": round(entry_px, 2),
+        "sl": round(sl_px, 2),
+        "tp": round(tp_px, 2),
+        "be_trigger": round(be_px, 2),
+        "be_moved": False,
+        "contracts": contracts,
+        "lot_qty": round(contracts * spec["lot_size"], 4),
+        "risk_inr": round(risk_lot * contracts, 2),
+        "fee_inr": round(fee_lot * contracts, 2),
         "margin_inr": round((notional_lot * contracts) / CONFIG["max_leverage"], 2),
     }
+
+
+def manage_open_position(state: dict, df_by_sym: dict, now_utc: datetime) -> bool:
+    """Returns True if scanner is LOCKED (pending order, active trade, or cooldown)."""
+    pending = state.get("pending_order")
+    if pending is not None:
+        sym = pending["symbol"]
+        expires_at = datetime.fromisoformat(pending["expires_at"])
+        if now_utc >= expires_at:
+            send_telegram(
+                f"⏳ <b>LIMIT ORDER EXPIRED</b> — {sym} ({pending['side']}) @ ${pending['entry']}\n"
+                "Cancel order in Delta app. Scanner unlocked."
+            )
+            state["pending_order"] = None
+            return False
+
+        if sym in df_by_sym and not df_by_sym[sym].empty:
+            bar = df_by_sym[sym].iloc[-1]
+            filled = (
+                (pending["side"] == "LONG" and bar["low"] <= pending["entry"])
+                or (pending["side"] == "SHORT" and bar["high"] >= pending["entry"])
+            )
+            if filled:
+                state["active_trade"] = pending
+                state["pending_order"] = None
+                send_telegram(
+                    f"✅ <b>LIMIT ORDER FILLED — TRADE ACTIVE!</b>\n"
+                    f"Pair: {sym} ({pending['side']}) @ ${pending['entry']}\n"
+                    f"SL: ${pending['sl']} | TP: ${pending['tp']}\n"
+                    "<i>All new signals paused until this trade closes.</i>"
+                )
+        return True
+
+    active = state.get("active_trade")
+    if active is not None:
+        sym = active["symbol"]
+        if sym in df_by_sym and not df_by_sym[sym].empty:
+            bar = df_by_sym[sym].iloc[-1]
+            closed_msg = None
+
+            if active["side"] == "LONG":
+                if bar["low"] <= active["sl"]:
+                    tag = "🛡 BE HIT" if active["be_moved"] else "🛑 SL HIT"
+                    closed_msg = f"{tag} — {sym} LONG @ ${active['sl']}"
+                elif bar["high"] >= active["tp"]:
+                    closed_msg = f"🎯 <b>TARGET (1:3) HIT!</b> — {sym} LONG @ ${active['tp']}"
+                elif (not active["be_moved"]) and bar["high"] >= active["be_trigger"]:
+                    active["sl"] = round(active["entry"] * 1.001, 2)
+                    active["be_moved"] = True
+                    send_telegram(
+                        f"🛡 <b>MOVE SL TO BREAKEVEN (+2.0R)</b>\n"
+                        f"{sym} LONG hit ${active['be_trigger']} — shift SL to <b>${active['sl']}</b>"
+                    )
+            else:
+                if bar["high"] >= active["sl"]:
+                    tag = "🛡 BE HIT" if active["be_moved"] else "🛑 SL HIT"
+                    closed_msg = f"{tag} — {sym} SHORT @ ${active['sl']}"
+                elif bar["low"] <= active["tp"]:
+                    closed_msg = f"🎯 <b>TARGET (1:3) HIT!</b> — {sym} SHORT @ ${active['tp']}"
+                elif (not active["be_moved"]) and bar["low"] <= active["be_trigger"]:
+                    active["sl"] = round(active["entry"] * 0.999, 2)
+                    active["be_moved"] = True
+                    send_telegram(
+                        f"🛡 <b>MOVE SL TO BREAKEVEN (+2.0R)</b>\n"
+                        f"{sym} SHORT hit ${active['be_trigger']} — shift SL to <b>${active['sl']}</b>"
+                    )
+
+            if closed_msg is not None:
+                send_telegram(f"{closed_msg}\nCooldown: {CONFIG['post_trade_cooldown_minutes']} min, then scanner unlocks.")
+                state["active_trade"] = None
+                state["cooldown_until"] = (now_utc + timedelta(minutes=CONFIG["post_trade_cooldown_minutes"])).isoformat()
+                return True
+        return True
+
+    if state.get("cooldown_until"):
+        cd_until = datetime.fromisoformat(state["cooldown_until"])
+        if now_utc < cd_until:
+            return True
+        state["cooldown_until"] = None
+
+    return False
 
 
 def main():
@@ -211,7 +319,11 @@ def main():
     blocked, news_label = check_news_blackout(now_utc)
     if blocked:
         if not state.get("in_news"):
-            send_telegram(f"⚠️ <b>NEWS BLACKOUT ON (±10 min)</b>\nEvent: {news_label}\nClose active trades & cancel pending Limit Orders.")
+            had_open = state.get("active_trade") or state.get("pending_order")
+            state["active_trade"] = None
+            state["pending_order"] = None
+            extra = " Active trade/limit cleared!" if had_open else ""
+            send_telegram(f"⚠️ <b>NEWS BLACKOUT ON (±10 min)</b>\nEvent: {news_label}.{extra}\nClose trades & cancel pending orders.")
             state["in_news"] = True
         save_state(state)
         return
@@ -219,8 +331,26 @@ def main():
         send_telegram("✅ <b>News Blackout Over</b> — Cloud SMC Scanner resumed.")
         state["in_news"] = False
 
+    df_by_sym = {}
+    new_syms = []
+    for sym in CONFIG["symbols"]:
+        df = fetch_recent_candles(sym)
+        if df.empty:
+            continue
+        df_by_sym[sym] = df
+        ts_str = str(df["timestamp"].iloc[-1])
+        if state["last_candle"].get(sym) != ts_str:
+            state["last_candle"][sym] = ts_str
+            new_syms.append(sym)
+
+    locked = manage_open_position(state, df_by_sym, now_utc)
+    if locked:
+        print("Scanner LOCKED (active/pending trade or cooldown).")
+        save_state(state)
+        return
+
     if not (CONFIG["session_start_ist"] <= ist_hour < CONFIG["session_end_ist"]):
-        print(f"Outside IST session ({ist_hour}:xx IST). Skipping.")
+        print(f"Outside IST session ({ist_hour}:xx IST).")
         save_state(state)
         return
 
@@ -229,20 +359,14 @@ def main():
         save_state(state)
         return
 
-    for sym in CONFIG["symbols"]:
-        df = fetch_recent_candles(sym)
-        if df.empty:
-            continue
-        ts_str = str(df["timestamp"].iloc[-1])
-        if state["last_candle"].get(sym) == ts_str:
-            continue
-        state["last_candle"][sym] = ts_str
-
-        sig = evaluate_latest_signal(sym, df)
+    for sym in new_syms:
+        sig = evaluate_latest_signal(sym, df_by_sym[sym])
         if sig is not None:
             state["daily_count"] += 1
+            sig["expires_at"] = (now_utc + timedelta(minutes=CONFIG["limit_expiry_minutes"])).isoformat()
+            state["pending_order"] = sig
             icon = "🟢" if sig["side"] == "LONG" else "🔴"
-            ist_time = (sig["candle_ts"] + IST_OFFSET).strftime("%d %b %H:%M IST")
+            ist_time = (pd.Timestamp(sig["candle_ts"]) + IST_OFFSET).strftime("%d %b %H:%M IST")
             send_telegram(
                 f"{icon} <b>DELTA SMC v3 SIGNAL ({state['daily_count']}/{CONFIG['max_signals_per_day']})</b>\n"
                 f"━━━━━━━━━━━━━━\n"
@@ -257,10 +381,9 @@ def main():
                 f"<b>Qty:</b> {sig['contracts']} contract(s) ({sig['lot_qty']})\n"
                 f"<b>Max Risk:</b> ₹{sig['risk_inr']} / ₹{CONFIG['max_sl_inr']:.0f}\n"
                 f"<b>Est. Fee+GST:</b> ₹{sig['fee_inr']} | Margin: ₹{sig['margin_inr']}\n"
-                f"<i>Candle: {ist_time}</i>"
+                f"<i>Candle: {ist_time} | Scanner LOCKED until this trade closes</i>"
             )
-            if state["daily_count"] >= CONFIG["max_signals_per_day"]:
-                break
+            break
 
     save_state(state)
     print(f"Cloud check complete at {now_utc.strftime('%H:%M UTC')} (daily signals: {state['daily_count']})")
@@ -268,3 +391,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+```
